@@ -44,6 +44,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var torch = false
     @Published var zoom: CGFloat = 1
     @Published var records: [Record] = []
+    @Published var recording = false
+    @Published var recProgress: Double = 0
 
     let session = AVCaptureSession()
     private let videoQ = DispatchQueue(label: "plate.video", qos: .userInitiated)
@@ -57,6 +59,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var lastAdded: [String: Date] = [:]
     private var frameCount = 0
     private var fpsStart = Date()
+    // 錄影
+    private var writer: AVAssetWriter?
+    private var wInput: AVAssetWriterInput?
+    private var recStart: CMTime?
+    private var recSeconds: Double = 10
+    private var recDone: ((URL?) -> Void)?
 
     override init() {
         super.init()
@@ -135,6 +143,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     // MARK: 每一幀
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if writer != nil { handleRecording(sampleBuffer); return }
         guard !paused, let engine = engine, engine.ok,
               let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ciImg = CIImage(cvPixelBuffer: pb)
@@ -190,6 +199,82 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             return CarBox(rect: d.rect, cls: d.cls, score: d.score, hasPlate: has)
         }
         return (cars, plates, newPlates)
+    }
+
+    // MARK: 錄影（錄影時暫停辨識，保持流暢）
+
+    func startRecording(seconds: Double = 10, completion: @escaping (URL?) -> Void) {
+        videoQ.async {
+            guard self.writer == nil else { return }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            guard let w = try? AVAssetWriter(outputURL: url, fileType: .mp4) else {
+                DispatchQueue.main.async { completion(nil) }; return
+            }
+            self.writer = w; self.wInput = nil; self.recStart = nil
+            self.recSeconds = seconds; self.recDone = completion
+            self.paused = false; self.tracks = []
+            DispatchQueue.main.async {
+                self.frozen = nil; self.cars = []; self.plates = []
+                self.recording = true; self.recProgress = 0; self.status = "錄影中…"
+            }
+        }
+    }
+
+    func stopRecording() { videoQ.async { self.finishRecording() } }
+
+    private func handleRecording(_ sb: CMSampleBuffer) {
+        guard let w = writer else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+        if wInput == nil {
+            guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+            let settings: [String: Any] = [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: CVPixelBufferGetWidth(pb),
+                AVVideoHeightKey: CVPixelBufferGetHeight(pb),
+                AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 8_000_000]
+            ]
+            let inp = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+            inp.expectsMediaDataInRealTime = true
+            guard w.canAdd(inp) else { finishRecording(); return }
+            w.add(inp)
+            guard w.startWriting() else { finishRecording(); return }
+            w.startSession(atSourceTime: pts)
+            wInput = inp; recStart = pts
+        }
+        if let inp = wInput, inp.isReadyForMoreMediaData { inp.append(sb) }
+        let elapsed = CMTimeGetSeconds(CMTimeSubtract(pts, recStart ?? pts))
+        let total = recSeconds
+        DispatchQueue.main.async { self.recProgress = min(1, elapsed / total) }
+        if elapsed >= total { finishRecording() }
+    }
+
+    private func finishRecording() {
+        guard let w = writer else { return }
+        let done = recDone, inp = wInput
+        writer = nil; wInput = nil; recDone = nil
+        guard let i = inp, w.status == .writing else {
+            DispatchQueue.main.async { self.recording = false; self.status = "錄影失敗"; done?(nil) }
+            return
+        }
+        i.markAsFinished()
+        w.finishWriting {
+            let ok = w.status == .completed
+            DispatchQueue.main.async {
+                self.recording = false
+                self.status = ok ? "影片已加入檢舉" : "錄影失敗"
+                done?(ok ? w.outputURL : nil)
+            }
+        }
+    }
+
+    /// 給檢舉用：目前畫面（定格優先）與最可能的車牌
+    func snapshot() -> (UIImage?, String) {
+        var img = frozen
+        if img == nil { videoQ.sync { if let cg = self.lastFrame { img = UIImage(cgImage: cg) } } }
+        let plate = plates.filter { $0.text != nil }
+            .max { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }?.text
+            ?? records.first.map { Date().timeIntervalSince($0.date) < 120 ? $0.plate : "" } ?? ""
+        return (img, plate)
     }
 
     // MARK: 定格 / 照片

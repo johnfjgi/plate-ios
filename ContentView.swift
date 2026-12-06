@@ -88,9 +88,13 @@ struct Overlay: View {
 
 struct ContentView: View {
     @EnvironmentObject var s: Scanner
+    @EnvironmentObject var store: ReportStore
+    @EnvironmentObject var locator: Locator
     @State private var pick: PhotosPickerItem? = nil
     @State private var showList = false
+    @State private var listTab = 0
     @State private var toast: String? = nil
+    @State private var reportBox: IDBox? = nil
 
     var body: some View {
         ZStack {
@@ -117,6 +121,8 @@ struct ContentView: View {
                 bottomPanel
             }
 
+            if s.recording { recordingOverlay }
+
             if let t = toast {
                 Text(t).padding(.horizontal, 16).padding(.vertical, 10)
                     .background(.black.opacity(0.8)).cornerRadius(10)
@@ -132,7 +138,14 @@ struct ContentView: View {
                 pick = nil
             }
         }
-        .sheet(isPresented: $showList) { RecordList().environmentObject(s) }
+        .sheet(isPresented: $showList) {
+            RecordList(tab: $listTab, openReport: { id in openReport(id, closingList: true) })
+                .environmentObject(s).environmentObject(store)
+        }
+        .sheet(item: $reportBox) { box in
+            ReportSheet(id: box.id, onRecord: record)
+                .environmentObject(store).environmentObject(locator)
+        }
     }
 
     var topBar: some View {
@@ -169,18 +182,22 @@ struct ContentView: View {
             }
             HStack(spacing: 8) {
                 if s.frozen != nil {
-                    panelButton("繼續掃描", "play.fill", bg: Color(white: 0.18)) { s.resume() }
+                    panelButton("繼續", "play.fill", bg: Color(white: 0.18)) { s.resume() }
                 } else {
-                    panelButton("定格辨識", "camera.viewfinder", bg: accent, fg: .black) { s.snap() }
+                    panelButton("定格", "camera.viewfinder", bg: accent, fg: .black) { s.snap() }
                         .disabled(!s.ready)
                 }
                 PhotosPicker(selection: $pick, matching: .images) {
-                    Label("照片", systemImage: "photo").font(.system(size: 15, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .background(Color(white: 0.18)).foregroundColor(.white).cornerRadius(12)
+                    VStack(spacing: 4) {
+                        Image(systemName: "photo").font(.system(size: 18))
+                        Text("照片").font(.system(size: 12, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .background(Color(white: 0.18)).foregroundColor(.white).cornerRadius(12)
                 }
                 .disabled(!s.ready)
-                panelButton("紀錄 \(s.records.count)", "list.bullet", bg: Color(white: 0.18)) { showList = true }
+                panelButton("檢舉", "exclamationmark.bubble.fill", bg: plateRed) { newReport() }
+                panelButton("紀錄", "list.bullet", bg: Color(white: 0.18)) { showList = true }
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -200,9 +217,62 @@ struct ContentView: View {
 
     func panelButton(_ t: String, _ icon: String, bg: Color, fg: Color = .white, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(t, systemImage: icon).font(.system(size: 15, weight: .semibold))
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(bg).foregroundColor(fg).cornerRadius(12)
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 18))
+                Text(t).font(.system(size: 12, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(bg).foregroundColor(fg).cornerRadius(12)
+        }
+    }
+
+    // MARK: 檢舉
+
+    func newReport() {
+        let (img, plate) = s.snapshot()
+        let r = store.create(photo: img, plate: plate)
+        openReport(r.id, closingList: false)
+    }
+
+    func openReport(_ id: UUID, closingList: Bool) {
+        if closingList {
+            showList = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { reportBox = IDBox(id: id) }
+        } else {
+            reportBox = IDBox(id: id)
+        }
+    }
+
+    func record(_ id: UUID) {
+        if s.frozen != nil { s.resume() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            s.startRecording(seconds: 10) { url in
+                if let u = url { store.attachVideo(id, from: u) }
+                reportBox = IDBox(id: id)
+            }
+        }
+    }
+
+    var recordingOverlay: some View {
+        VStack {
+            HStack(spacing: 8) {
+                Circle().fill(Color.red).frame(width: 10, height: 10)
+                Text("錄影中 \(max(0, 10 - Int(s.recProgress * 10))) 秒").font(.system(size: 15, weight: .semibold))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(.black.opacity(0.7)).foregroundColor(.white).clipShape(Capsule())
+            .padding(.top, 60)
+            Spacer()
+            Button { s.stopRecording() } label: {
+                ZStack {
+                    Circle().stroke(Color.white.opacity(0.3), lineWidth: 5)
+                    Circle().trim(from: 0, to: s.recProgress).stroke(Color.red, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    RoundedRectangle(cornerRadius: 6).fill(Color.red).frame(width: 28, height: 28)
+                }
+                .frame(width: 78, height: 78)
+            }
+            .padding(.bottom, 230)
         }
     }
 
@@ -226,45 +296,66 @@ struct ContentView: View {
 
 // MARK: - 紀錄清單
 
+struct IDBox: Identifiable { let id: UUID }
+
 struct RecordList: View {
     @EnvironmentObject var s: Scanner
+    @EnvironmentObject var store: ReportStore
     @Environment(\.dismiss) var dismiss
+    @Binding var tab: Int
+    var openReport: (UUID) -> Void
     @State private var confirmClear = false
+    @State private var showProfile = false
 
     var body: some View {
         NavigationStack {
-            List {
-                if s.records.isEmpty {
-                    Text("還沒有紀錄").foregroundColor(.gray)
+            VStack(spacing: 0) {
+                Picker("", selection: $tab) {
+                    Text("辨識紀錄").tag(0)
+                    Text("檢舉案件").tag(1)
                 }
-                ForEach(s.records) { r in
-                    HStack {
-                        Text(r.plate).font(.system(size: 20, weight: .bold, design: .rounded))
-                        Spacer()
-                        Text(r.date, format: .dateTime.month().day().hour().minute().second())
-                            .font(.footnote).foregroundColor(.gray)
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture { UIPasteboard.general.string = r.plate }
-                }
-                .onDelete { s.deleteRecords(at: $0) }
+                .pickerStyle(.segmented).padding(.horizontal).padding(.vertical, 8)
+                if tab == 0 { plates } else { ReportList(open: openReport).environmentObject(store) }
             }
-            .navigationTitle("辨識紀錄")
+            .navigationTitle(tab == 0 ? "辨識紀錄" : "檢舉案件")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("關閉") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    ShareLink(item: s.csv, preview: SharePreview("車牌紀錄.csv")) {
-                        Image(systemName: "square.and.arrow.up")
+                    if tab == 0 {
+                        ShareLink(item: s.csv, preview: SharePreview("車牌紀錄.csv")) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    } else {
+                        Button { showProfile = true } label: { Image(systemName: "person.crop.circle") }
                     }
-                }
-                ToolbarItem(placement: .bottomBar) {
-                    Button("清除全部", role: .destructive) { confirmClear = true }
-                        .disabled(s.records.isEmpty)
                 }
             }
             .confirmationDialog("確定清除全部紀錄？", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("清除全部", role: .destructive) { s.clearRecords() }
+            }
+            .sheet(isPresented: $showProfile) { ProfileView().environmentObject(store) }
+        }
+    }
+
+    var plates: some View {
+        List {
+            if s.records.isEmpty {
+                Text("還沒有紀錄").foregroundColor(.gray)
+            }
+            ForEach(s.records) { r in
+                HStack {
+                    Text(r.plate).font(.system(size: 20, weight: .bold, design: .rounded))
+                    Spacer()
+                    Text(r.date, format: .dateTime.month().day().hour().minute().second())
+                        .font(.footnote).foregroundColor(.gray)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { UIPasteboard.general.string = r.plate }
+            }
+            .onDelete { s.deleteRecords(at: $0) }
+            if !s.records.isEmpty {
+                Button("清除全部", role: .destructive) { confirmClear = true }
             }
         }
     }
