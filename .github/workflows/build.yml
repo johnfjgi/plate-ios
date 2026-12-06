@@ -1,0 +1,66 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download plate models
+        run: |
+          mkdir -p Models
+          curl -fsSL -o Models/plate_det.onnx https://github.com/ankandrew/open-image-models/releases/download/assets/yolo-v9-t-384-license-plates-end2end.onnx
+          curl -fsSL -o Models/plate_ocr.onnx https://github.com/ankandrew/cnn-ocr-lp/releases/download/arg-plates/cct_xs_v2_global.onnx
+          ls -la Models
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Export car detector (YOLOv8n)
+        run: |
+          pip install -q ultralytics onnx onnxslim
+          yolo export model=yolov8n.pt format=onnx imgsz=320 opset=12
+          mv yolov8n.onnx Models/car_det.onnx
+          ls -la Models
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build
+        run: |
+          set +e
+          xcodebuild -project PlateScan.xcodeproj -scheme PlateScan -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1
+          code=$?
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build.log | head -n 60
+          exit $code
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PlateScan.app Payload/
+          zip -qry PlateScan.ipa Payload
+          ls -la PlateScan.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlateScan-ipa
+          path: PlateScan.ipa
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: 車牌掃描 build ${{ github.run_number }}
+          files: PlateScan.ipa
