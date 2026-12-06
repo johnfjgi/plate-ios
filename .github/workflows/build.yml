@@ -37,14 +37,22 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
+      - name: Resolve packages
+        run: |
+          for i in 1 2 3; do
+            xcodebuild -resolvePackageDependencies -project PlateScan.xcodeproj -scheme PlateScan -scmProvider system -clonedSourcePackagesDirPath SourcePackages && break
+            echo "retry $i"; sleep 10
+          done
+
       - name: Build
         run: |
           set +e
           xcodebuild -project PlateScan.xcodeproj -scheme PlateScan -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build -scmProvider system -clonedSourcePackagesDirPath SourcePackages \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1
           code=$?
           grep -E "error:|BUILD (SUCCEEDED|FAILED)" build.log | head -n 60
+          if [ $code -ne 0 ]; then echo "----- tail -----"; tail -n 60 build.log; fi
           exit $code
 
       - name: Package IPA
