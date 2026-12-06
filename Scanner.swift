@@ -1,0 +1,275 @@
+import Foundation
+import AVFoundation
+import CoreImage
+import UIKit
+
+struct CarBox: Identifiable {
+    let id = UUID()
+    var rect: CGRect
+    var cls: Int
+    var score: Float
+    var hasPlate = false
+}
+
+struct PlateBox: Identifiable {
+    let id: Int
+    var rect: CGRect
+    var text: String?
+}
+
+struct Record: Identifiable, Codable {
+    var id = UUID()
+    var plate: String
+    var date: Date
+}
+
+private struct Track {
+    var id: Int
+    var rect: CGRect
+    var votes: [String: Float] = [:]
+    var seen: Date
+    var best: String? { votes.max(by: { $0.value < $1.value })?.key }
+}
+
+final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published var cars: [CarBox] = []
+    @Published var plates: [PlateBox] = []
+    @Published var imageSize = CGSize(width: 1080, height: 1920)
+    @Published var frozen: UIImage? = nil
+    @Published var fitMode = false          // 照片用完整顯示，相機用填滿
+    @Published var status = "載入模型中…"
+    @Published var fps = 0
+    @Published var ready = false
+    @Published var busy = false
+    @Published var torch = false
+    @Published var zoom: CGFloat = 1
+    @Published var records: [Record] = []
+
+    let session = AVCaptureSession()
+    private let videoQ = DispatchQueue(label: "plate.video", qos: .userInitiated)
+    private var engine: Engine?
+    private var tracks: [Track] = []
+    private var nextId = 1
+    private var paused = false
+    private var lastFrame: CGImage?
+    private let ci = CIContext(options: [.useSoftwareRenderer: false])
+    private var device: AVCaptureDevice?
+    private var lastAdded: [String: Date] = [:]
+    private var frameCount = 0
+    private var fpsStart = Date()
+
+    override init() {
+        super.init()
+        loadRecords()
+        videoQ.async { [weak self] in
+            let e = Engine()
+            self?.engine = e
+            DispatchQueue.main.async {
+                self?.ready = e.ok
+                self?.status = e.ok ? "對準車輛開始掃描" : "模型載入失敗"
+            }
+        }
+        setupCamera()
+    }
+
+    // MARK: 相機
+
+    private func setupCamera() {
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            guard let self = self else { return }
+            guard granted else {
+                DispatchQueue.main.async { self.status = "沒有相機權限，請到 設定 > 車牌掃描 開啟相機" }
+                return
+            }
+            self.videoQ.async { self.configure() }
+        }
+    }
+
+    private func configure() {
+        session.beginConfiguration()
+        session.sessionPreset = session.canSetSessionPreset(.hd1920x1080) ? .hd1920x1080 : .high
+        guard let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              let input = try? AVCaptureDeviceInput(device: dev), session.canAddInput(input) else {
+            session.commitConfiguration()
+            DispatchQueue.main.async { self.status = "找不到後鏡頭" }
+            return
+        }
+        session.addInput(input)
+        device = dev
+        let out = AVCaptureVideoDataOutput()
+        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        out.alwaysDiscardsLateVideoFrames = true
+        out.setSampleBufferDelegate(self, queue: videoQ)
+        if session.canAddOutput(out) { session.addOutput(out) }
+        if let conn = out.connection(with: .video) {
+            if #available(iOS 17.0, *) {
+                if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
+            } else if conn.isVideoOrientationSupported {
+                conn.videoOrientation = .portrait
+            }
+        }
+        session.commitConfiguration()
+        if (try? dev.lockForConfiguration()) != nil {
+            if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            if dev.isAutoFocusRangeRestrictionSupported { dev.autoFocusRangeRestriction = .far }
+            dev.unlockForConfiguration()
+        }
+        session.startRunning()
+    }
+
+    func setTorch(_ on: Bool) {
+        guard let d = device, d.hasTorch, (try? d.lockForConfiguration()) != nil else { return }
+        d.torchMode = on ? .on : .off
+        d.unlockForConfiguration()
+        torch = on
+    }
+
+    func setZoom(_ z: CGFloat) {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        let v = min(max(1, z), min(d.activeFormat.videoMaxZoomFactor, 8))
+        d.ramp(toVideoZoomFactor: v, withRate: 8)
+        d.unlockForConfiguration()
+        zoom = v
+    }
+
+    // MARK: 每一幀
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard !paused, let engine = engine, engine.ok,
+              let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImg = CIImage(cvPixelBuffer: pb)
+        guard let cg = ci.createCGImage(ciImg, from: ciImg.extent) else { return }
+        lastFrame = cg
+        let r = process(cg, engine: engine, precise: false)
+        frameCount += 1
+        let now = Date()
+        var newFps: Int? = nil
+        if now.timeIntervalSince(fpsStart) > 1 {
+            newFps = Int(Double(frameCount) / now.timeIntervalSince(fpsStart))
+            frameCount = 0; fpsStart = now
+        }
+        let size = CGSize(width: cg.width, height: cg.height)
+        DispatchQueue.main.async {
+            guard self.frozen == nil else { return }
+            self.imageSize = size
+            self.cars = r.cars
+            self.plates = r.plates
+            if let f = newFps { self.fps = f }
+            for p in r.newPlates { self.addRecord(p) }
+        }
+    }
+
+    private func process(_ cg: CGImage, engine: Engine, precise: Bool)
+        -> (cars: [CarBox], plates: [PlateBox], newPlates: [String]) {
+        let carDets = engine.detectCars(cg)
+        let plateDets = Array(engine.detectPlates(cg, thr: precise ? 0.2 : 0.3).prefix(precise ? 8 : 3))
+        let now = Date()
+        var newPlates: [String] = []
+        if precise { tracks = [] }
+        for d in plateDets {
+            let read = engine.read(cg, rect: d.rect, precise: precise)
+            var idx = tracks.firstIndex { iou($0.rect, d.rect) > 0.1 }
+            if idx == nil {
+                tracks.append(Track(id: nextId, rect: d.rect, seen: now)); nextId += 1
+                idx = tracks.count - 1
+            }
+            tracks[idx!].rect = d.rect
+            tracks[idx!].seen = now
+            if let rd = read {
+                let txt = rd.0, conf = rd.1
+                tracks[idx!].votes[txt, default: 0] += conf * (precise ? 3 : 1)
+                if let b = tracks[idx!].best, (tracks[idx!].votes[b] ?? 0) >= 1.6 || precise {
+                    newPlates.append(b)
+                }
+            }
+        }
+        tracks.removeAll { now.timeIntervalSince($0.seen) > (precise ? 1e9 : 0.9) }
+        let plates = tracks.map { PlateBox(id: $0.id, rect: $0.rect, text: $0.best) }
+        let cars = carDets.map { d -> CarBox in
+            let has = plates.contains { p in p.text != nil && d.rect.contains(CGPoint(x: p.rect.midX, y: p.rect.midY)) }
+            return CarBox(rect: d.rect, cls: d.cls, score: d.score, hasPlate: has)
+        }
+        return (cars, plates, newPlates)
+    }
+
+    // MARK: 定格 / 照片
+
+    func snap() {
+        videoQ.async {
+            guard let cg = self.lastFrame else { return }
+            self.analyzeStill(cg, fit: false)
+        }
+    }
+
+    func analyze(photo: UIImage) {
+        let maxSide: CGFloat = 2400
+        let sc = min(1, maxSide / max(photo.size.width, photo.size.height))
+        let size = CGSize(width: (photo.size.width * sc).rounded(), height: (photo.size.height * sc).rounded())
+        let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in photo.draw(in: CGRect(origin: .zero, size: size)) }
+        guard let cg = img.cgImage else { return }
+        videoQ.async { self.analyzeStill(cg, fit: true) }
+    }
+
+    private func analyzeStill(_ cg: CGImage, fit: Bool) {
+        guard let engine = engine, engine.ok else { return }
+        paused = true
+        DispatchQueue.main.async {
+            self.frozen = UIImage(cgImage: cg); self.fitMode = fit
+            self.imageSize = CGSize(width: cg.width, height: cg.height)
+            self.cars = []; self.plates = []
+            self.busy = true; self.status = "精準辨識中…"
+        }
+        let r = process(cg, engine: engine, precise: true)
+        DispatchQueue.main.async {
+            self.cars = r.cars; self.plates = r.plates; self.busy = false
+            let found = r.plates.compactMap { $0.text }
+            self.status = found.isEmpty ? "沒讀到車牌，靠近一點、正對車牌再試" : "找到：" + found.joined(separator: "、")
+            for p in r.newPlates { self.addRecord(p, force: true) }
+        }
+    }
+
+    func resume() {
+        videoQ.async {
+            self.tracks = []
+            self.paused = false
+        }
+        frozen = nil; cars = []; plates = []
+        status = "對準車輛開始掃描"
+    }
+
+    // MARK: 紀錄
+
+    private func addRecord(_ p: String, force: Bool = false) {
+        let now = Date()
+        if !force, let last = lastAdded[p], now.timeIntervalSince(last) < 30 { return }
+        lastAdded[p] = now
+        records.removeAll { $0.plate == p && now.timeIntervalSince($0.date) < 30 }
+        records.insert(Record(plate: p, date: now), at: 0)
+        if records.count > 500 { records.removeLast(records.count - 500) }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        saveRecords()
+    }
+
+    func deleteRecords(at offsets: IndexSet) {
+        records.remove(atOffsets: offsets); saveRecords()
+    }
+
+    func clearRecords() {
+        records = []; lastAdded = [:]; saveRecords()
+    }
+
+    var csv: String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return "車牌,時間\n" + records.map { "\($0.plate),\(f.string(from: $0.date))" }.joined(separator: "\n")
+    }
+
+    private func saveRecords() {
+        if let d = try? JSONEncoder().encode(records) { UserDefaults.standard.set(d, forKey: "records") }
+    }
+
+    private func loadRecords() {
+        if let d = UserDefaults.standard.data(forKey: "records"),
+           let r = try? JSONDecoder().decode([Record].self, from: d) { records = r }
+    }
+}
