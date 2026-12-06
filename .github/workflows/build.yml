@@ -32,20 +32,23 @@ jobs:
           mv yolov8n.onnx Models/car_det.onnx
           ls -la Models
 
+      - name: Convert models to Core ML
+        run: |
+          pip install -q onnx onnx2torch coremltools==9.0 torch
+          python convert.py Models
+          mkdir -p Compiled
+          for m in car_det plate_det plate_ocr; do xcrun coremlcompiler compile Models/$m.mlpackage Compiled/; done
+          ls -la Compiled
+
       - name: Generate Xcode project
         run: |
           brew install xcodegen
           xcodegen generate
 
-      - name: Install pods
-        run: |
-          pod --version
-          pod install --repo-update
-
       - name: Build
         run: |
           set +e
-          xcodebuild -workspace PlateScan.xcworkspace -scheme PlateScan -configuration Release \
+          xcodebuild -project PlateScan.xcodeproj -scheme PlateScan -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1
           code=$?
