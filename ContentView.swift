@@ -11,14 +11,31 @@ final class PreviewView: UIView {
 
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    /// (畫面座標, 相機座標)
+    var onTap: (CGPoint, CGPoint) -> Void
+
+    func makeCoordinator() -> Coord { Coord(onTap: onTap) }
+
     func makeUIView(context: Context) -> PreviewView {
         let v = PreviewView()
         v.previewLayer.session = session
         v.previewLayer.videoGravity = .resizeAspectFill
         v.backgroundColor = .black
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coord.tapped(_:)))
+        v.addGestureRecognizer(tap)
         return v
     }
-    func updateUIView(_ uiView: PreviewView, context: Context) {}
+    func updateUIView(_ uiView: PreviewView, context: Context) { context.coordinator.onTap = onTap }
+
+    final class Coord: NSObject {
+        var onTap: (CGPoint, CGPoint) -> Void
+        init(onTap: @escaping (CGPoint, CGPoint) -> Void) { self.onTap = onTap }
+        @objc func tapped(_ g: UITapGestureRecognizer) {
+            guard let v = g.view as? PreviewView else { return }
+            let p = g.location(in: v)
+            onTap(p, v.previewLayer.captureDevicePointConverted(fromLayerPoint: p))
+        }
+    }
 }
 
 // MARK: - 座標換算（影像 → 畫面）
@@ -95,6 +112,7 @@ struct ContentView: View {
     @State private var listTab = 0
     @State private var toast: String? = nil
     @State private var reportBox: IDBox? = nil
+    @State private var focusAt: CGPoint? = nil
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -109,7 +127,16 @@ struct ContentView: View {
                             .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
                     } else {
-                        CameraPreview(session: s.session)
+                        CameraPreview(session: s.session) { viewPt, devPt in
+                            s.focus(at: devPt)
+                            withAnimation(.easeOut(duration: 0.15)) { focusAt = viewPt }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation { focusAt = nil } }
+                        }
+                        if let f = focusAt {
+                            RoundedRectangle(cornerRadius: 4).stroke(Color.yellow, lineWidth: 1.5)
+                                .frame(width: 74, height: 74).position(f)
+                                .allowsHitTesting(false).transition(.scale(scale: 1.4).combined(with: .opacity))
+                        }
                     }
                     Overlay(size: geo.size)
                 }
@@ -162,6 +189,14 @@ struct ContentView: View {
                     Label("降溫中", systemImage: "thermometer.high").font(.caption2).foregroundColor(.orange)
                 } else {
                     Text("\(s.fps) 次/秒").font(.caption2).foregroundColor(.white.opacity(0.6))
+                }
+                Button { s.autoFreeze.toggle() } label: {
+                    Text(s.autoFreeze ? "自動定格 開" : "自動定格 關")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10).frame(height: 32)
+                        .background(s.autoFreeze ? accent : Color.black.opacity(0.4))
+                        .foregroundColor(s.autoFreeze ? .black : .white)
+                        .clipShape(Capsule())
                 }
                 Button { s.setTorch(!s.torch) } label: {
                     Image(systemName: s.torch ? "flashlight.on.fill" : "flashlight.off.fill")

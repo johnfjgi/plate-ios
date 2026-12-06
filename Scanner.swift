@@ -47,6 +47,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var records: [Record] = []
     @Published var recording = false
     @Published var hot = false              // 手機過熱，自動降速
+    @Published var autoFreeze = UserDefaults.standard.object(forKey: "autoFreeze") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoFreeze, forKey: "autoFreeze") }
+    }
     @Published var recProgress: Double = 0
 
     let session = AVCaptureSession()
@@ -68,6 +71,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var lastActivity = Date()
     private var blocked = false             // 有其他畫面蓋住相機時不辨識
     private var lastPB: CVPixelBuffer?
+    // 對焦 / 自動定格
+    private var manualFocusUntil = Date.distantPast
+    private var lastPlateFocus = Date.distantPast
+    private var autoFrozen: [String: Date] = [:]
     // 錄影
     private var writer: AVAssetWriter?
     private var wInput: AVAssetWriterInput?
@@ -128,6 +135,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         session.commitConfiguration()
         if (try? dev.lockForConfiguration()) != nil {
             if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
             if dev.isAutoFocusRangeRestrictionSupported { dev.autoFocusRangeRestriction = .far }
             // 相機降到 24 fps，夠用又省電
             if dev.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 24 && 24 <= $0.maxFrameRate }) {
@@ -137,6 +146,43 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             dev.unlockForConfiguration()
         }
         session.startRunning()
+    }
+
+    // MARK: 對焦
+
+    /// 點螢幕對焦：devicePoint 是相機座標（0~1）
+    func focus(at p: CGPoint) {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) {
+            d.focusPointOfInterest = p; d.focusMode = .autoFocus
+        }
+        if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) {
+            d.exposurePointOfInterest = p; d.exposureMode = .continuousAutoExposure
+        }
+        d.unlockForConfiguration()
+        let until = Date().addingTimeInterval(5)
+        videoQ.async { self.manualFocusUntil = until }
+        // 5 秒後回到連續自動對焦
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.1) { [weak self] in
+            guard let self = self, let d = self.device, Date() >= until,
+                  (try? d.lockForConfiguration()) != nil else { return }
+            if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+            d.unlockForConfiguration()
+        }
+    }
+
+    /// 自動對焦到車牌（影像座標 → 相機座標；影像已轉成直式）
+    private func focusOnPlate(_ r: CGRect, size: CGSize) {
+        let now = Date()
+        guard now > manualFocusUntil, now.timeIntervalSince(lastPlateFocus) > 1,
+              let d = device, d.isFocusPointOfInterestSupported,
+              (try? d.lockForConfiguration()) != nil else { return }
+        let p = CGPoint(x: r.midY / size.height, y: 1 - r.midX / size.width)
+        d.focusPointOfInterest = p
+        if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+        if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = p }
+        d.unlockForConfiguration()
+        lastPlateFocus = now
     }
 
     func setTorch(_ on: Bool) {
@@ -179,6 +225,24 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         lastFrame = cg
         let r = process(cg, engine: engine, precise: false)
         if !r.cars.isEmpty || !r.plates.isEmpty { lastActivity = now }
+        let fsize = CGSize(width: cg.width, height: cg.height)
+        if let p = r.plates.max(by: { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }) {
+            focusOnPlate(p.rect, size: fsize)
+        }
+        // 自動定格：同時看到車和穩定讀到的車牌
+        if autoFreeze, let hit = r.cars.first(where: { $0.hasPlate }),
+           let plate = r.plates.first(where: { p in p.text != nil && r.newPlates.contains(p.text!) &&
+                                               hit.rect.contains(CGPoint(x: p.rect.midX, y: p.rect.midY)) })?.text,
+           now.timeIntervalSince(autoFrozen[plate] ?? .distantPast) > 30 {
+            autoFrozen[plate] = now
+            let newOnes = r.newPlates
+            DispatchQueue.main.async {
+                for p in newOnes { self.addRecord(p) }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            }
+            analyzeStill(cg, fit: false, auto: true)
+            return
+        }
         frameCount += 1
         var newFps: Int? = nil
         if now.timeIntervalSince(fpsStart) > 1 {
@@ -361,7 +425,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         videoQ.async { self.analyzeStill(cg, fit: true) }
     }
 
-    private func analyzeStill(_ cg: CGImage, fit: Bool) {
+    private func analyzeStill(_ cg: CGImage, fit: Bool, auto: Bool = false) {
         guard let engine = engine, engine.ok else { return }
         paused = true
         DispatchQueue.main.async {
@@ -374,7 +438,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         DispatchQueue.main.async {
             self.cars = r.cars; self.plates = r.plates; self.busy = false
             let found = r.plates.compactMap { $0.text }
-            self.status = found.isEmpty ? "沒讀到車牌，靠近一點、正對車牌再試" : "找到：" + found.joined(separator: "、")
+            self.status = found.isEmpty ? "沒讀到車牌，靠近一點、正對車牌再試"
+                : (auto ? "自動定格：" : "找到：") + found.joined(separator: "、")
             for p in r.newPlates { self.addRecord(p, force: true) }
         }
     }
