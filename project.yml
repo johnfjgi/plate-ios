@@ -11,7 +11,8 @@ targets:
       - path: .
         includes:
           - "*.swift"
-      - path: Models
+      - path: Compiled
+        type: folder
         buildPhase: resources
     info:
       path: Info.plist

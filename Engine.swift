@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 import Vision
-import onnxruntime_objc
+import CoreML
 
 struct Det {
     var rect: CGRect
@@ -39,7 +39,7 @@ enum Img {
         return ok ? (buf, scale, dx, dy) : nil
     }
 
-    static func chwFloat(_ buf: [UInt8], w: Int, h: Int) -> Data {
+    static func chwFloat(_ buf: [UInt8], w: Int, h: Int) -> [Float] {
         let n = w * h
         var f = [Float](repeating: 0, count: 3 * n)
         for i in 0..<n {
@@ -47,16 +47,16 @@ enum Img {
             f[n + i] = Float(buf[i * 4 + 1]) / 255
             f[2 * n + i] = Float(buf[i * 4 + 2]) / 255
         }
-        return f.withUnsafeBufferPointer { Data(buffer: $0) }
+        return f
     }
 
-    static func hwcRGB(_ buf: [UInt8], w: Int, h: Int) -> Data {
-        var u = [UInt8](repeating: 0, count: w * h * 3)
+    static func hwcRGB(_ buf: [UInt8], w: Int, h: Int) -> [Float] {
+        var u = [Float](repeating: 0, count: w * h * 3)
         var j = 0
         for i in stride(from: 0, to: buf.count, by: 4) {
-            u[j] = buf[i]; u[j + 1] = buf[i + 1]; u[j + 2] = buf[i + 2]; j += 3
+            u[j] = Float(buf[i]); u[j + 1] = Float(buf[i + 1]); u[j + 2] = Float(buf[i + 2]); j += 3
         }
-        return Data(u)
+        return u
     }
 }
 
@@ -75,44 +75,36 @@ func nms(_ d: [Det], thr: CGFloat) -> [Det] {
     return keep
 }
 
-// MARK: - ONNX 模型包裝
+// MARK: - Core ML 模型包裝
 
-final class OnnxModel {
-    let session: ORTSession
+final class CMModel {
+    let model: MLModel
     let inName: String
-    let outNames: [String]
 
-    init?(name: String, env: ORTEnv) {
-        guard let path = Bundle.main.path(forResource: name, ofType: "onnx") else {
+    init?(name: String) {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc", subdirectory: "Compiled") else {
             print("model not found", name); return nil
         }
-        do {
-            let opts = try ORTSessionOptions()
-            try opts.setIntraOpNumThreads(2)
-            session = try ORTSession(env: env, modelPath: path, sessionOptions: opts)
-            inName = try session.inputNames()[0]
-            outNames = try session.outputNames()
-        } catch {
-            print("load error", name, error); return nil
-        }
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+        guard let m = try? MLModel(contentsOf: url, configuration: cfg),
+              let n = m.modelDescription.inputDescriptionsByName.keys.first else { return nil }
+        model = m; inName = n
     }
 
-    func run(_ data: Data, type: ORTTensorElementDataType, shape: [Int]) throws -> [String: (Data, [Int])] {
-        let v = try ORTValue(tensorData: NSMutableData(data: data), elementType: type,
-                             shape: shape.map { NSNumber(value: $0) })
-        let out = try session.run(withInputs: [inName: v], outputNames: Set(outNames), runOptions: nil)
-        var r: [String: (Data, [Int])] = [:]
-        for (k, val) in out {
-            let d = try val.tensorData() as Data
-            let s = try val.tensorTypeAndShapeInfo().shape.map { $0.intValue }
-            r[k] = (d, s)
+    /// 回傳每個輸出的 (資料, 形狀)
+    func run(_ data: [Float], shape: [Int]) -> [(data: [Float], shape: [Int])] {
+        guard let arr = try? MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float32) else { return [] }
+        let p = arr.dataPointer.bindMemory(to: Float.self, capacity: data.count)
+        data.withUnsafeBufferPointer { src in p.update(from: src.baseAddress!, count: data.count) }
+        guard let fp = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: arr)]),
+              let out = try? model.prediction(from: fp) else { return [] }
+        return out.featureNames.sorted().compactMap { name -> (data: [Float], shape: [Int])? in
+            guard let a = out.featureValue(for: name)?.multiArrayValue else { return nil }
+            let shaped = MLShapedArray<Float>(converting: a)
+            return (shaped.scalars, a.shape.map { $0.intValue })
         }
-        return r
     }
-}
-
-func floats(_ d: Data) -> [Float] {
-    d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
 }
 
 // MARK: - 台灣車牌格式
@@ -149,21 +141,16 @@ enum TWPlate {
 // MARK: - 推論引擎
 
 final class Engine {
-    let car: OnnxModel?
-    let det: OnnxModel?
-    let ocr: OnnxModel?
+    let car: CMModel?
+    let det: CMModel?
+    let ocr: CMModel?
     static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_")
     static let vehicleClasses: Set<Int> = [2, 3, 5, 7] // car, motorcycle, bus, truck
 
     init() {
-        let env = try? ORTEnv(loggingLevel: ORTLoggingLevel.warning)
-        if let env = env {
-            car = OnnxModel(name: "car_det", env: env)
-            det = OnnxModel(name: "plate_det", env: env)
-            ocr = OnnxModel(name: "plate_ocr", env: env)
-        } else {
-            car = nil; det = nil; ocr = nil
-        }
+        car = CMModel(name: "car_det")
+        det = CMModel(name: "plate_det")
+        ocr = CMModel(name: "plate_ocr")
     }
 
     var ok: Bool { det != nil && ocr != nil }
@@ -174,9 +161,9 @@ final class Engine {
         let S = 320
         let full = CGRect(x: 0, y: 0, width: img.width, height: img.height)
         guard let r = Img.render(img, crop: full, w: S, h: S, letterbox: true),
-              let out = try? m.run(Img.chwFloat(r.buf, w: S, h: S), type: .float, shape: [1, 3, S, S]),
-              let first = out.values.first, first.1.count == 3 else { return [] }
-        let f = floats(first.0), shape = first.1
+              let first = m.run(Img.chwFloat(r.buf, w: S, h: S), shape: [1, 3, S, S]).first,
+              first.shape.count == 3 else { return [] }
+        let f = first.data, shape = first.shape
         let C = shape[1], A = shape[2]
         var res: [Det] = []
         for j in 0..<A {
@@ -194,33 +181,31 @@ final class Engine {
         return nms(res, thr: 0.45)
     }
 
-    /// YOLOv9-t 車牌偵測（end2end），輸入 384，輸出 [n,7]
+    /// YOLOv9-t 車牌偵測，輸入 384；輸出 boxes [1,N,4]（xyxy）與 scores [1,N,1]
     func detectPlates(_ img: CGImage, thr: Float) -> [Det] {
         guard let m = det else { return [] }
         let S = 384
         let full = CGRect(x: 0, y: 0, width: img.width, height: img.height)
-        guard let r = Img.render(img, crop: full, w: S, h: S, letterbox: true),
-              let out = try? m.run(Img.chwFloat(r.buf, w: S, h: S), type: .float, shape: [1, 3, S, S]),
-              let first = out.values.first else { return [] }
-        let f = floats(first.0)
+        guard let r = Img.render(img, crop: full, w: S, h: S, letterbox: true) else { return [] }
+        let outs = m.run(Img.chwFloat(r.buf, w: S, h: S), shape: [1, 3, S, S])
+        guard let boxes = outs.first(where: { $0.shape.last == 4 }),
+              let scores = outs.first(where: { $0.shape.last == 1 }) else { return [] }
+        let b = boxes.data, s = scores.data
         var res: [Det] = []
-        for i in 0..<(f.count / 7) {
-            let s = f[i * 7 + 6]
-            guard s >= thr else { continue }
-            let x1 = (CGFloat(f[i * 7 + 1]) - r.dx) / r.scale, y1 = (CGFloat(f[i * 7 + 2]) - r.dy) / r.scale
-            let x2 = (CGFloat(f[i * 7 + 3]) - r.dx) / r.scale, y2 = (CGFloat(f[i * 7 + 4]) - r.dy) / r.scale
-            res.append(Det(rect: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1), score: s, cls: 0))
+        for i in 0..<min(s.count, b.count / 4) where s[i] >= thr {
+            let x1 = (CGFloat(b[i * 4]) - r.dx) / r.scale, y1 = (CGFloat(b[i * 4 + 1]) - r.dy) / r.scale
+            let x2 = (CGFloat(b[i * 4 + 2]) - r.dx) / r.scale, y2 = (CGFloat(b[i * 4 + 3]) - r.dy) / r.scale
+            res.append(Det(rect: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1), score: s[i], cls: 0))
         }
-        return res.sorted { $0.score > $1.score }
+        return nms(res, thr: 0.5)
     }
 
     /// fast-plate-ocr，輸入 128×64 RGB uint8
     func readOnnx(_ img: CGImage, rect: CGRect) -> (String, Float)? {
         guard let m = ocr,
               let r = Img.render(img, crop: rect, w: 128, h: 64, letterbox: false),
-              let out = try? m.run(Img.hwcRGB(r.buf, w: 128, h: 64), type: .uInt8, shape: [1, 64, 128, 3]) else { return nil }
-        let key = out.keys.contains("plate") ? "plate" : out.keys.first!
-        let p = floats(out[key]!.0)
+              let out = m.run(Img.hwcRGB(r.buf, w: 128, h: 64), shape: [1, 64, 128, 3]).first else { return nil }
+        let p = out.data
         let K = Engine.alphabet.count, slots = p.count / K
         var s = "", probs: [Float] = []
         for k in 0..<slots {
