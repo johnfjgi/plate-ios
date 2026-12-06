@@ -95,6 +95,7 @@ struct ContentView: View {
     @State private var listTab = 0
     @State private var toast: String? = nil
     @State private var reportBox: IDBox? = nil
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         ZStack {
@@ -138,6 +139,9 @@ struct ContentView: View {
                 pick = nil
             }
         }
+        .onChange(of: phase) { p in s.setActive(p == .active) }
+        .onChange(of: showList) { _ in s.setBlocked(showList || reportBox != nil) }
+        .onChange(of: reportBox?.id) { _ in s.setBlocked(showList || reportBox != nil) }
         .sheet(isPresented: $showList) {
             RecordList(tab: $listTab, openReport: { id in openReport(id, closingList: true) })
                 .environmentObject(s).environmentObject(store)
@@ -154,7 +158,11 @@ struct ContentView: View {
             Text(s.status).font(.footnote).foregroundColor(.white.opacity(0.85)).lineLimit(1)
             Spacer()
             if s.frozen == nil {
-                Text("\(s.fps) fps").font(.caption2).foregroundColor(.white.opacity(0.6))
+                if s.hot {
+                    Label("降溫中", systemImage: "thermometer.high").font(.caption2).foregroundColor(.orange)
+                } else {
+                    Text("\(s.fps) 次/秒").font(.caption2).foregroundColor(.white.opacity(0.6))
+                }
                 Button { s.setTorch(!s.torch) } label: {
                     Image(systemName: s.torch ? "flashlight.on.fill" : "flashlight.off.fill")
                         .frame(width: 40, height: 40).background(.black.opacity(0.4)).clipShape(Circle())

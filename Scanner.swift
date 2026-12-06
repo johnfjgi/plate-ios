@@ -28,6 +28,7 @@ private struct Track {
     var rect: CGRect
     var votes: [String: Float] = [:]
     var seen: Date
+    var lastOCR = Date.distantPast
     var best: String? { votes.max(by: { $0.value < $1.value })?.key }
 }
 
@@ -45,6 +46,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var zoom: CGFloat = 1
     @Published var records: [Record] = []
     @Published var recording = false
+    @Published var hot = false              // 手機過熱，自動降速
     @Published var recProgress: Double = 0
 
     let session = AVCaptureSession()
@@ -59,6 +61,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var lastAdded: [String: Date] = [:]
     private var frameCount = 0
     private var fpsStart = Date()
+    // 省電
+    private var lastInfer = Date.distantPast
+    private var lastCarRun = Date.distantPast
+    private var lastCarDets: [Det] = []
+    private var lastActivity = Date()
+    private var blocked = false             // 有其他畫面蓋住相機時不辨識
+    private var lastPB: CVPixelBuffer?
     // 錄影
     private var writer: AVAssetWriter?
     private var wInput: AVAssetWriterInput?
@@ -120,6 +129,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         if (try? dev.lockForConfiguration()) != nil {
             if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
             if dev.isAutoFocusRangeRestrictionSupported { dev.autoFocusRangeRestriction = .far }
+            // 相機降到 24 fps，夠用又省電
+            if dev.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 24 && 24 <= $0.maxFrameRate }) {
+                dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 24)
+                dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 24)
+            }
             dev.unlockForConfiguration()
         }
         session.startRunning()
@@ -142,57 +156,96 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: 每一幀
 
+    /// 每次辨識的間隔：有車時約 6 次/秒，畫面沒東西 8 秒後降到 2 次/秒，過熱再降
+    private var interval: TimeInterval {
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical: return 2.0
+        case .serious: return 0.7
+        default: break
+        }
+        return Date().timeIntervalSince(lastActivity) > 8 ? 0.5 : 0.16
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if writer != nil { handleRecording(sampleBuffer); return }
-        guard !paused, let engine = engine, engine.ok,
-              let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastPB = pb
+        let now = Date()
+        guard !paused, !blocked, let engine = engine, engine.ok,
+              now.timeIntervalSince(lastInfer) >= interval else { return }
+        lastInfer = now
         let ciImg = CIImage(cvPixelBuffer: pb)
         guard let cg = ci.createCGImage(ciImg, from: ciImg.extent) else { return }
         lastFrame = cg
         let r = process(cg, engine: engine, precise: false)
+        if !r.cars.isEmpty || !r.plates.isEmpty { lastActivity = now }
         frameCount += 1
-        let now = Date()
         var newFps: Int? = nil
         if now.timeIntervalSince(fpsStart) > 1 {
-            newFps = Int(Double(frameCount) / now.timeIntervalSince(fpsStart))
+            newFps = Int((Double(frameCount) / now.timeIntervalSince(fpsStart)).rounded())
             frameCount = 0; fpsStart = now
         }
         let size = CGSize(width: cg.width, height: cg.height)
+        let isHot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
         DispatchQueue.main.async {
             guard self.frozen == nil else { return }
             self.imageSize = size
             self.cars = r.cars
             self.plates = r.plates
             if let f = newFps { self.fps = f }
+            if self.hot != isHot { self.hot = isHot }
             for p in r.newPlates { self.addRecord(p) }
         }
     }
 
+    /// 有其他畫面（檢舉、紀錄）蓋住相機時暫停辨識
+    func setBlocked(_ b: Bool) { videoQ.async { self.blocked = b } }
+
+    /// App 進背景時關相機
+    func setActive(_ active: Bool) {
+        videoQ.async {
+            if active { if !self.session.isRunning && !self.session.inputs.isEmpty { self.session.startRunning() } }
+            else {
+                if self.writer != nil { self.finishRecording() }
+                if self.session.isRunning { self.session.stopRunning() }
+            }
+        }
+        if !active, torch { torch = false }
+    }
+
     private func process(_ cg: CGImage, engine: Engine, precise: Bool)
         -> (cars: [CarBox], plates: [PlateBox], newPlates: [String]) {
-        let carDets = engine.detectCars(cg)
-        let plateDets = Array(engine.detectPlates(cg, thr: precise ? 0.2 : 0.3).prefix(precise ? 8 : 3))
         let now = Date()
+        // 車輛框每 0.5 秒更新一次就夠了
+        if precise || now.timeIntervalSince(lastCarRun) > 0.5 {
+            lastCarDets = engine.detectCars(cg); lastCarRun = now
+        }
+        let carDets = lastCarDets
+        let plateDets = Array(engine.detectPlates(cg, thr: precise ? 0.2 : 0.3).prefix(precise ? 8 : 3))
         var newPlates: [String] = []
         if precise { tracks = [] }
         for d in plateDets {
-            let read = engine.read(cg, rect: d.rect, precise: precise)
             var idx = tracks.firstIndex { iou($0.rect, d.rect) > 0.1 }
             if idx == nil {
                 tracks.append(Track(id: nextId, rect: d.rect, seen: now)); nextId += 1
                 idx = tracks.count - 1
             }
-            tracks[idx!].rect = d.rect
-            tracks[idx!].seen = now
-            if let rd = read {
-                let txt = rd.0, conf = rd.1
-                tracks[idx!].votes[txt, default: 0] += conf * (precise ? 3 : 1)
-                if let b = tracks[idx!].best, (tracks[idx!].votes[b] ?? 0) >= 1.6 || precise {
+            let i = idx!
+            tracks[i].rect = d.rect
+            tracks[i].seen = now
+            // 已經穩定讀到的車牌，每 3 秒才重讀一次
+            let stable = (tracks[i].best.flatMap { tracks[i].votes[$0] } ?? 0) >= 2.5
+            if !precise && stable && now.timeIntervalSince(tracks[i].lastOCR) < 3 { continue }
+            tracks[i].lastOCR = now
+            if let rd = engine.read(cg, rect: d.rect, precise: precise) {
+                tracks[i].votes[rd.0, default: 0] += rd.1 * (precise ? 3 : 1)
+                if let b = tracks[i].best, (tracks[i].votes[b] ?? 0) >= 1.6 || precise {
                     newPlates.append(b)
                 }
             }
         }
-        tracks.removeAll { now.timeIntervalSince($0.seen) > (precise ? 1e9 : 0.9) }
+        let keep = precise ? 1e9 : max(0.9, interval * 2.5)
+        tracks.removeAll { now.timeIntervalSince($0.seen) > keep }
         let plates = tracks.map { PlateBox(id: $0.id, rect: $0.rect, text: $0.best) }
         let cars = carDets.map { d -> CarBox in
             let has = plates.contains { p in p.text != nil && d.rect.contains(CGPoint(x: p.rect.midX, y: p.rect.midY)) }
@@ -270,7 +323,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     /// 給檢舉用：目前畫面（定格優先）與最可能的車牌
     func snapshot() -> (UIImage?, String) {
         var img = frozen
-        if img == nil { videoQ.sync { if let cg = self.lastFrame { img = UIImage(cgImage: cg) } } }
+        if img == nil {
+            videoQ.sync {
+                if let pb = self.lastPB {
+                    let c = CIImage(cvPixelBuffer: pb)
+                    if let cg = self.ci.createCGImage(c, from: c.extent) { img = UIImage(cgImage: cg) }
+                } else if let cg = self.lastFrame { img = UIImage(cgImage: cg) }
+            }
+        }
         let plate = plates.filter { $0.text != nil }
             .max { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }?.text
             ?? records.first.map { Date().timeIntervalSince($0.date) < 120 ? $0.plate : "" } ?? ""
@@ -281,8 +341,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     func snap() {
         videoQ.async {
-            guard let cg = self.lastFrame else { return }
-            self.analyzeStill(cg, fit: false)
+            var cg = self.lastFrame
+            if let pb = self.lastPB {
+                let c = CIImage(cvPixelBuffer: pb)
+                cg = self.ci.createCGImage(c, from: c.extent) ?? cg
+            }
+            guard let frame = cg else { return }
+            self.analyzeStill(frame, fit: false)
         }
     }
 

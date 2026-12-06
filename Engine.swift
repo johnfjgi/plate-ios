@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import Vision
 import CoreML
+import Accelerate
 
 struct Det {
     var rect: CGRect
@@ -39,13 +40,19 @@ enum Img {
         return ok ? (buf, scale, dx, dy) : nil
     }
 
+    /// RGBA uint8 → 平面 RGB float（0~1），用 Accelerate 向量運算
     static func chwFloat(_ buf: [UInt8], w: Int, h: Int) -> [Float] {
         let n = w * h
         var f = [Float](repeating: 0, count: 3 * n)
-        for i in 0..<n {
-            f[i] = Float(buf[i * 4]) / 255
-            f[n + i] = Float(buf[i * 4 + 1]) / 255
-            f[2 * n + i] = Float(buf[i * 4 + 2]) / 255
+        var scale: Float = 1 / 255
+        buf.withUnsafeBufferPointer { src in
+            f.withUnsafeMutableBufferPointer { dst in
+                for c in 0..<3 {
+                    let d = dst.baseAddress! + c * n
+                    vDSP_vfltu8(src.baseAddress! + c, 4, d, 1, vDSP_Length(n))
+                    vDSP_vsmul(d, 1, &scale, d, 1, vDSP_Length(n))
+                }
+            }
         }
         return f
     }
@@ -242,11 +249,17 @@ final class Engine {
     /// 合併兩種辨識結果，回傳最可信的台灣車牌
     func read(_ img: CGImage, rect: CGRect, precise: Bool) -> (String, Float)? {
         var cands: [String: Float] = [:]
+        var sure = false
         if let o = readOnnx(img, rect: rect) {
             let s = o.0, c = o.1
-            if let f = TWPlate.fit(s) { cands[f.0, default: 0] += c - Float(f.1) * 0.15 }
+            if let f = TWPlate.fit(s) {
+                cands[f.0, default: 0] += c - Float(f.1) * 0.15
+                sure = f.1 == 0 && c > 0.85
+            }
             else if c > 0.92 && s.count >= 5 { cands[s, default: 0] += c - 0.25 }
         }
+        // 車牌模型很有把握時，即時模式就不再跑 Apple 文字辨識（省電）
+        if sure && !precise { return cands.max(by: { $0.value < $1.value }).map { ($0.key, min($0.value, 1.5)) } }
         for (s, c) in readVision(img, rect: rect, accurate: true) {
             let clean = s.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
             // 從長字串中找出符合格式的片段
